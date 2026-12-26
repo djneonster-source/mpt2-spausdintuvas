@@ -3,6 +3,11 @@ package lt.geliu.spausdintuvas
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -10,6 +15,7 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -18,6 +24,9 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.print.PrintAttributes
 import android.print.PrinterCapabilitiesInfo
@@ -42,16 +51,43 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 // ============================================================================
-// 1. PAGRINDINIS EKRANAS (PRINTERIO PASIRINKIMAS IR DALINIMOSI PRIĖMIMAS)
+// BENDRI NUSTATYMAI
+// ============================================================================
+object PrinterPrefs {
+    const val PREFS_NAME = "mpt2_clean_printer_prefs"
+    const val KEY_PRINTER_MAC = "printer_mac"
+    const val KEY_PRINTER_NAME = "printer_name"
+    const val KEY_KEEP_ALIVE = "keep_alive_enabled"
+
+    fun getMac(context: Context): String? =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PRINTER_MAC, null)
+
+    fun getName(context: Context): String? =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PRINTER_NAME, null)
+
+    fun isKeepAlive(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_KEEP_ALIVE, false)
+
+    fun setKeepAlive(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_KEEP_ALIVE, enabled)
+            .apply()
+    }
+}
+
+// ============================================================================
+// 1. PAGRINDINIS EKRANAS (PRINTERIO PASIRINKIMAS, RYŠIO PALAIKYMAS, DALINIMASIS)
 // ============================================================================
 class MainActivity : Activity() {
 
-    private val PREFS_NAME = "mpt2_clean_printer_prefs"
-    private val KEY_PRINTER_MAC = "printer_mac"
-    private val KEY_PRINTER_NAME = "printer_name"
-    private val REQ_BT_PERMS = 101
+    private val REQ_PERMS = 101
 
     private lateinit var statusText: TextView
+    private lateinit var btnKeepAlive: Button
     private lateinit var deviceListView: ListView
     private val pairedDevices = mutableListOf<BluetoothDevice>()
     private val executor = Executors.newSingleThreadExecutor()
@@ -59,12 +95,16 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
-        ensureBluetoothPermissions()
+        ensurePermissions()
 
-        // Jei į programėlę pasidalinta PDF arba nuotrauka iš „Gėlių Apskaitos“
         if (intent?.action == Intent.ACTION_SEND) {
             handleIncomingShare(intent)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateStatusLabel()
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -74,9 +114,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * Sukuria paprastą, švarią vartotojo sąsają be papildomų XML failų.
-     */
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -95,9 +132,17 @@ class MainActivity : Activity() {
         statusText = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.DKGRAY)
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, 20)
         }
         root.addView(statusText)
+
+        btnKeepAlive = Button(this).apply {
+            setOnClickListener { toggleKeepAlive() }
+        }
+        root.addView(btnKeepAlive, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = 16 })
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -149,17 +194,19 @@ class MainActivity : Activity() {
         updateStatusLabel()
     }
 
-    private fun ensureBluetoothPermissions() {
+    private fun ensurePermissions() {
+        val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val needed = arrayOf(
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_SCAN
-            )
-            val missing = needed.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-            if (missing) {
-                requestPermissions(needed, REQ_BT_PERMS)
-                return
-            }
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+            needed.add(Manifest.permission.BLUETOOTH_SCAN)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = needed.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), REQ_PERMS)
+            return
         }
         loadPairedDevices()
     }
@@ -168,7 +215,7 @@ class MainActivity : Activity() {
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_BT_PERMS) {
+        if (requestCode == REQ_PERMS) {
             loadPairedDevices()
         }
     }
@@ -200,33 +247,86 @@ class MainActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun saveSelectedDevice(device: BluetoothDevice) {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString(KEY_PRINTER_MAC, device.address)
-            .putString(KEY_PRINTER_NAME, device.name ?: device.address)
+        getSharedPreferences(PrinterPrefs.PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(PrinterPrefs.KEY_PRINTER_MAC, device.address)
+            .putString(PrinterPrefs.KEY_PRINTER_NAME, device.name ?: device.address)
             .apply()
+        EscPosBluetoothPrinter.disconnect()
+        if (PrinterPrefs.isKeepAlive(this)) {
+            startKeepAliveService()
+        }
         updateStatusLabel()
         toast("Pasirinktas: ${device.name ?: device.address}")
     }
 
-    private fun getSavedMac(): String? {
-        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_PRINTER_MAC, null)
+    private fun toggleKeepAlive() {
+        val mac = PrinterPrefs.getMac(this)
+        if (mac == null) {
+            toast("Pirmiausia pasirinkite MPT-II spausdintuvą!")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ensurePermissions()
+            return
+        }
+
+        val currentlyEnabled = PrinterPrefs.isKeepAlive(this)
+        if (!currentlyEnabled) {
+            PrinterPrefs.setKeepAlive(this, true)
+            startKeepAliveService()
+            toast("Jungiamasi ir palaikomas ryšys fone...")
+        } else {
+            PrinterPrefs.setKeepAlive(this, false)
+            stopKeepAliveService()
+            toast("Nuolatinis ryšys išjungtas.")
+        }
+        updateStatusLabel()
+    }
+
+    private fun startKeepAliveService() {
+        val intent = Intent(this, Mpt2KeepAliveService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+    }
+
+    private fun stopKeepAliveService() {
+        val intent = Intent(this, Mpt2KeepAliveService::class.java).apply {
+            action = Mpt2KeepAliveService.ACTION_STOP
+        }
+        startService(intent)
     }
 
     private fun updateStatusLabel() {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val name = prefs.getString(KEY_PRINTER_NAME, null)
-        val mac = prefs.getString(KEY_PRINTER_MAC, null)
+        val name = PrinterPrefs.getName(this)
+        val mac = PrinterPrefs.getMac(this)
+        val keepAlive = PrinterPrefs.isKeepAlive(this)
+        val connected = EscPosBluetoothPrinter.isConnected()
+
+        btnKeepAlive.text = if (keepAlive) {
+            "Nuolatinis ryšys fone: ĮJUNGTAS (spauskite išjungti)"
+        } else {
+            "Palaikyti ryšį fone (greitam spausdinimui)"
+        }
+        btnKeepAlive.setBackgroundColor(
+            if (keepAlive) Color.parseColor("#059669") else Color.parseColor("#E5E7EB")
+        )
+        btnKeepAlive.setTextColor(if (keepAlive) Color.WHITE else Color.parseColor("#1F2937"))
+
+        val connState = if (connected) "PRIJUNGTAS" else "laukiama spausdinimo"
         statusText.text = if (mac != null) {
-            "Pasirinktas spausdintuvas: $name ($mac)\nNorėdami spausdinti iš naršyklės, įjunkite „MPT-II Spausdintuvas“ spausdinimo nustatymuose."
+            "Spausdintuvas: $name ($mac)\nBūsena: $connState"
         } else {
             "Spausdintuvas nepasirinktas. Pasirinkite MPT-II iš sąrašo apačioje."
         }
     }
 
     private fun runTestPrint() {
-        val mac = getSavedMac()
+        val mac = PrinterPrefs.getMac(this)
         if (mac == null) {
             toast("Pirmiausia pasirinkite MPT-II spausdintuvą!")
             return
@@ -235,18 +335,21 @@ class MainActivity : Activity() {
         executor.execute {
             try {
                 EscPosBluetoothPrinter.printTest(this, mac)
-                runOnUiThread { toast("Testas atspausdintas!") }
+                runOnUiThread {
+                    updateStatusLabel()
+                    toast("Testas atspausdintas!")
+                }
             } catch (e: Exception) {
-                runOnUiThread { toast("Klaida: ${e.message}") }
+                runOnUiThread {
+                    updateStatusLabel()
+                    toast("Klaida: ${e.message}")
+                }
             }
         }
     }
 
-    /**
-     * Priima PDF arba nuotrauką per „Dalintis“ mygtuką ir iš karto atspausdina.
-     */
     private fun handleIncomingShare(shareIntent: Intent) {
-        val mac = getSavedMac()
+        val mac = PrinterPrefs.getMac(this)
         if (mac == null) {
             toast("Pirmiausia pasirinkite MPT-II spausdintuvą!")
             return
@@ -310,13 +413,117 @@ class MainActivity : Activity() {
 }
 
 // ============================================================================
-// 2. ANDROID SISTEMOS SPAUSDINIMO TARNYBA (KAIP RAWBT, TIK VISIŠKAI ŠVARI)
+// 2. FONINĖ TARNYBA, PALAIKANTI NUOLATINĮ BLUETOOTH RYŠĮ SU MPT-II
+// ============================================================================
+class Mpt2KeepAliveService : Service() {
+
+    companion object {
+        const val ACTION_STOP = "lt.geliu.spausdintuvas.ACTION_STOP_KEEP_ALIVE"
+        private const val CHANNEL_ID = "mpt2_keep_alive_channel"
+        private const val NOTIF_ID = 4201
+    }
+
+    private val executor = Executors.newSingleThreadExecutor()
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            executor.execute { EscPosBluetoothPrinter.disconnect() }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val mac = PrinterPrefs.getMac(this)
+        if (mac == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        try {
+            val notif = buildNotification("Palaikomas ryšys su MPT-II (paruošta spausdinti)")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (e: Exception) {
+            PrinterPrefs.setKeepAlive(this, false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        executor.execute {
+            try {
+                EscPosBluetoothPrinter.connect(this, mac)
+            } catch (_: Exception) {
+                // Jei spausdintuvas šiuo metu išjungtas, prisijungs automatiškai spausdinimo metu
+            }
+        }
+
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (!PrinterPrefs.isKeepAlive(this)) {
+            executor.execute { EscPosBluetoothPrinter.disconnect() }
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "MPT-II Bluetooth ryšys",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(channel)
+        }
+
+        val openIntent = Intent(this, MainActivity::class.java)
+        val openPending = PendingIntent.getActivity(
+            this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = Intent(this, Mpt2KeepAliveService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPending = PendingIntent.getService(
+            this, 1, stopIntent, PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        return builder
+            .setContentTitle("MPT-II Spausdintuvas")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setOngoing(true)
+            .setContentIntent(openPending)
+            .addAction(
+                Notification.Action.Builder(
+                    null, "Atjungti", stopPending
+                ).build()
+            )
+            .build()
+    }
+}
+
+// ============================================================================
+// 3. ANDROID SISTEMOS SPAUSDINIMO TARNYBA (KAIP RAWBT, TIK VISIŠKAI ŠVARI)
 // ============================================================================
 class Mpt2PrintService : PrintService() {
 
-    private val PREFS_NAME = "mpt2_clean_printer_prefs"
-    private val KEY_PRINTER_MAC = "printer_mac"
     private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreatePrinterDiscoverySession(): PrinterDiscoverySession {
         return object : PrinterDiscoverySession() {
@@ -325,8 +532,8 @@ class Mpt2PrintService : PrintService() {
                 val thermal58 = PrintAttributes.MediaSize(
                     "THERMAL_58MM",
                     "58 mm čekis",
-                    2283, // ~58 mm tūkstantosiomis colio dalimis
-                    11811 // ~300 mm ilgio
+                    2283,
+                    11811
                 )
                 val capabilities = PrinterCapabilitiesInfo.Builder(printerId)
                     .addMediaSize(thermal58, true)
@@ -356,8 +563,7 @@ class Mpt2PrintService : PrintService() {
     }
 
     override fun onPrintJobQueued(printJob: PrintJob) {
-        val mac = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_PRINTER_MAC, null)
+        val mac = PrinterPrefs.getMac(this)
 
         if (mac == null) {
             printJob.fail("Atidarykite „MPT-II Spausdintuvas“ ir pasirinkite savo spausdintuvą.")
@@ -372,7 +578,6 @@ class Mpt2PrintService : PrintService() {
             return
         }
 
-        // Nukopijuojame PDF į laikiną failą, kad galėtume saugiai spausdinti foninėje gijoje
         val tempFile = File.createTempFile("mpt2_job_", ".pdf", cacheDir)
         try {
             ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
@@ -389,9 +594,18 @@ class Mpt2PrintService : PrintService() {
                 ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY).use { fileDesc ->
                     EscPosBluetoothPrinter.printPdfDescriptor(this, mac, fileDesc)
                 }
-                printJob.complete()
+                mainHandler.post {
+                    if (!printJob.isCancelled && !printJob.isFailed) {
+                        printJob.complete()
+                    }
+                }
             } catch (e: Exception) {
-                printJob.fail("Spausdinimo klaida: ${e.message}")
+                val msg = e.message ?: "Nežinoma klaida"
+                mainHandler.post {
+                    if (!printJob.isCancelled && !printJob.isCompleted) {
+                        printJob.fail("Spausdinimo klaida: $msg")
+                    }
+                }
             } finally {
                 tempFile.delete()
             }
@@ -400,16 +614,46 @@ class Mpt2PrintService : PrintService() {
 }
 
 // ============================================================================
-// 3. ESC/POS BLUETOOTH SPAUSDINIMO VARIKLIS (MPT-II 58 mm = 384 TAŠKAI)
+// 4. ESC/POS BLUETOOTH SPAUSDINIMO VARIKLIS (SU NUOLATINIU RYŠIU IR RECONNECT)
 // ============================================================================
 object EscPosBluetoothPrinter {
 
     private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-    private const val PRINTER_WIDTH_DOTS = 384 // Tikslus MPT-II 58 mm galvutės plotis
-    private const val SLICE_HEIGHT = 200       // Saugus juostos aukštis Bluetooth buferiui
+    private const val PRINTER_WIDTH_DOTS = 384
+    private const val SLICE_HEIGHT = 48
+    private const val CHUNK_SIZE = 512
+
+    private val lock = Any()
+    @Volatile private var activeSocket: BluetoothSocket? = null
+    @Volatile private var activeMac: String? = null
+
+    fun isConnected(): Boolean = activeSocket?.isConnected == true
 
     @SuppressLint("MissingPermission")
-    private fun openSocket(context: Context, macAddress: String): BluetoothSocket {
+    fun connect(context: Context, macAddress: String) {
+        synchronized(lock) {
+            getOrOpenSocketLocked(context, macAddress)
+        }
+    }
+
+    fun disconnect() {
+        synchronized(lock) {
+            try { activeSocket?.close() } catch (_: Exception) {}
+            activeSocket = null
+            activeMac = null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getOrOpenSocketLocked(context: Context, macAddress: String): BluetoothSocket {
+        val existing = activeSocket
+        if (existing != null && existing.isConnected && activeMac == macAddress) {
+            return existing
+        }
+        try { existing?.close() } catch (_: Exception) {}
+        activeSocket = null
+        activeMac = null
+
         val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = btManager.adapter ?: throw IllegalStateException("Bluetooth nepasiekiamas.")
         if (!adapter.isEnabled) throw IllegalStateException("Bluetooth išjungtas.")
@@ -419,40 +663,72 @@ object EscPosBluetoothPrinter {
 
         val socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
         socket.connect()
+        activeSocket = socket
+        activeMac = macAddress
         return socket
     }
 
-    /**
-     * Paprastas bandomasis spausdinimas ryšiui patikrinti.
-     */
-    fun printTest(context: Context, macAddress: String) {
-        val socket = openSocket(context, macAddress)
-        try {
-            val out = socket.outputStream
-            out.write(byteArrayOf(0x1B, 0x40)) // ESC @ (Inicializacija)
-            out.write("MPT-II 58mm RYŠYS VEIKIA!\n".toByteArray(Charsets.UTF_8))
-            out.write("Be jokiu reklamu ir uzrasu.\n\n\n".toByteArray(Charsets.UTF_8))
-            out.flush()
-            Thread.sleep(250)
-        } finally {
-            try { socket.close() } catch (_: Exception) {}
+    private fun runWithConnection(context: Context, macAddress: String, job: (OutputStream) -> Unit) {
+        val keepOpen = PrinterPrefs.isKeepAlive(context)
+        synchronized(lock) {
+            var attempt = 0
+            while (true) {
+                attempt++
+                try {
+                    val socket = getOrOpenSocketLocked(context, macAddress)
+                    val out = socket.outputStream
+                    out.write(byteArrayOf(0x1B, 0x40))
+                    out.flush()
+                    Thread.sleep(40)
+
+                    job(out)
+
+                    out.flush()
+                    if (!keepOpen) {
+                        Thread.sleep(1500)
+                        try { activeSocket?.close() } catch (_: Exception) {}
+                        activeSocket = null
+                        activeMac = null
+                    } else {
+                        Thread.sleep(150)
+                    }
+                    return
+                } catch (e: Exception) {
+                    try { activeSocket?.close() } catch (_: Exception) {}
+                    activeSocket = null
+                    activeMac = null
+                    if (attempt >= 2) throw e
+                    Thread.sleep(300)
+                }
+            }
         }
     }
 
-    /**
-     * Atspausdina visus PDF puslapius, automatiškai apkarpydamas tuščius baltus kraštus.
-     */
+    private fun writeChunked(out: OutputStream, data: ByteArray) {
+        var offset = 0
+        while (offset < data.size) {
+            val len = minOf(CHUNK_SIZE, data.size - offset)
+            out.write(data, offset, len)
+            out.flush()
+            offset += len
+            Thread.sleep(15)
+        }
+    }
+
+    fun printTest(context: Context, macAddress: String) {
+        runWithConnection(context, macAddress) { out ->
+            out.write("MPT-II 58mm RYSYS VEIKIA!\n".toByteArray(Charsets.UTF_8))
+            out.write("Be jokiu reklamu ir uzrasu.\n\n\n\n".toByteArray(Charsets.UTF_8))
+        }
+    }
+
     fun printPdfDescriptor(context: Context, macAddress: String, pfd: ParcelFileDescriptor) {
         val renderer = PdfRenderer(pfd)
-        val socket = openSocket(context, macAddress)
         try {
-            val out = socket.outputStream
-            out.write(byteArrayOf(0x1B, 0x40)) // ESC @
-
+            val pages = mutableListOf<Bitmap>()
             for (i in 0 until renderer.pageCount) {
                 val page = renderer.openPage(i)
                 try {
-                    // Renderiname aukšta raiška (x3), kad smulkus tekstas būtų itin ryškus
                     val scale = 3
                     val rawBmp = Bitmap.createBitmap(
                         page.width * scale,
@@ -462,44 +738,34 @@ object EscPosBluetoothPrinter {
                     val canvas = Canvas(rawBmp)
                     canvas.drawColor(Color.WHITE)
                     page.render(rawBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-
-                    writeBitmapToStream(out, rawBmp)
-                    rawBmp.recycle()
+                    pages.add(rawBmp)
                 } finally {
                     page.close()
                 }
             }
 
-            // Pastumiame popierių 3 eilutėmis į priekį, kad būtų patogu nuplėšti (jokių reklamų!)
-            out.write(byteArrayOf(0x1B, 0x64, 0x03))
-            out.flush()
-            Thread.sleep(300)
+            try {
+                runWithConnection(context, macAddress) { out ->
+                    for (bmp in pages) {
+                        writeBitmapToStream(out, bmp)
+                    }
+                    out.write(byteArrayOf(0x1B, 0x64, 0x05))
+                }
+            } finally {
+                pages.forEach { it.recycle() }
+            }
         } finally {
             try { renderer.close() } catch (_: Exception) {}
-            try { socket.close() } catch (_: Exception) {}
         }
     }
 
-    /**
-     * Atspausdina vieną nuotrauką (Bitmap).
-     */
     fun printBitmap(context: Context, macAddress: String, source: Bitmap) {
-        val socket = openSocket(context, macAddress)
-        try {
-            val out = socket.outputStream
-            out.write(byteArrayOf(0x1B, 0x40)) // ESC @
+        runWithConnection(context, macAddress) { out ->
             writeBitmapToStream(out, source)
-            out.write(byteArrayOf(0x1B, 0x64, 0x03)) // Pastumti 3 eilutes
-            out.flush()
-            Thread.sleep(300)
-        } finally {
-            try { socket.close() } catch (_: Exception) {}
+            out.write(byteArrayOf(0x1B, 0x64, 0x05))
         }
     }
 
-    /**
-     * Apkarpo baltus kraštus, pritaiko tiksliai 384 taškų pločiui ir išsiunčia ESC/POS GS v 0 komandomis.
-     */
     private fun writeBitmapToStream(out: OutputStream, source: Bitmap) {
         val cropped = cropWhiteMargins(source)
         val targetHeight = ((cropped.height.toFloat() / cropped.width.toFloat()) * PRINTER_WIDTH_DOTS)
@@ -509,17 +775,16 @@ object EscPosBluetoothPrinter {
         if (cropped !== source) cropped.recycle()
 
         try {
-            val widthBytes = PRINTER_WIDTH_DOTS / 8 // 48 baitai eilutėje
+            val widthBytes = PRINTER_WIDTH_DOTS / 8
             var yStart = 0
             while (yStart < scaled.height) {
                 val sliceH = minOf(SLICE_HEIGHT, scaled.height - yStart)
                 val baos = ByteArrayOutputStream()
 
-                // ESC/POS komanda: GS v 0 m xL xH yL yH [duomenys]
                 baos.write(0x1D)
                 baos.write(0x76)
                 baos.write(0x30)
-                baos.write(0x00) // Normalus dydis
+                baos.write(0x00)
                 baos.write(widthBytes and 0xFF)
                 baos.write((widthBytes shr 8) and 0xFF)
                 baos.write(sliceH and 0xFF)
@@ -536,7 +801,6 @@ object EscPosBluetoothPrinter {
                             val g = (px shr 8) and 0xFF
                             val bl = px and 0xFF
                             val luma = (0.299 * r + 0.587 * g + 0.114 * bl).toInt()
-                            // Tamsus pikselis (< 175) = spausdinamas juodas taškas
                             if (luma < 175) {
                                 b = b or (1 shl (7 - bit))
                             }
@@ -545,9 +809,7 @@ object EscPosBluetoothPrinter {
                     }
                 }
 
-                out.write(baos.toByteArray())
-                out.flush()
-                // Trumpa pauzė, kad MPT-II Bluetooth buferis spėtų apdoroti juostą
+                writeChunked(out, baos.toByteArray())
                 Thread.sleep(60)
                 yStart += sliceH
             }
@@ -556,10 +818,6 @@ object EscPosBluetoothPrinter {
         }
     }
 
-    /**
-     * Automatiškai nukerpa baltus A4 lapo kraštus aplink čekio tekstą,
-     * kad čekis užimtų visą 58 mm popieriaus plotį ir nebūtų sumažintas.
-     */
     private fun cropWhiteMargins(src: Bitmap): Bitmap {
         val w = src.width
         val h = src.height
@@ -572,7 +830,6 @@ object EscPosBluetoothPrinter {
         var maxY = 0
         var foundDark = false
 
-        // Tikriname kas antrą pikselį dėl greičio
         var y = 0
         while (y < h) {
             val rowOffset = y * w
