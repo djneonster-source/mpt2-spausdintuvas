@@ -1,73 +1,3 @@
-/*
- * ============================================================================
- *  MPT-II (58 mm) ŠVARI ANDROID SPAUSDINIMO PROGRAMĖLĖ (BE REKLAMŲ IR UŽRAŠŲ)
- * ============================================================================
- *
- *  KAIP SUSIKOMPILIUOTI Į .APK FAILĄ (Android Studio):
- *  1. Android Studio pasirinkite: New Project -> Empty Views Activity (Kotlin).
- *     Package name: lt.geliu.spausdintuvas
- *     Minimum SDK: API 24 (Android 7.0)
- *  2. Visą šio failo kodą įklijuokite į:
- *     app/src/main/java/lt/geliu/spausdintuvas/Mpt2PrintService.kt
- *     (seną MainActivity.kt failą ištrinkite, nes MainActivity jau yra čia).
- *  3. Sukurkite failą: app/src/main/res/xml/printservice.xml su tokiu turiniu:
- *
- *     <?xml version="1.0" encoding="utf-8"?>
- *     <print-service xmlns:android="http://schemas.android.com/apk/res/android"
- *         android:settingsActivity="lt.geliu.spausdintuvas.MainActivity" />
- *
- *  4. Pakeiskite app/src/main/AndroidManifest.xml turinį šiuo:
- *
- *     <?xml version="1.0" encoding="utf-8"?>
- *     <manifest xmlns:android="http://schemas.android.com/apk/res/android">
- *         <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
- *         <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
- *         <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
- *         <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
- *
- *         <application
- *             android:allowBackup="true"
- *             android:label="MPT-II Spausdintuvas"
- *             android:theme="@android:style/Theme.Material.Light">
- *
- *             <activity
- *                 android:name=".MainActivity"
- *                 android:exported="true">
- *                 <intent-filter>
- *                     <action android:name="android.intent.action.MAIN" />
- *                     <category android:name="android.intent.category.LAUNCHER" />
- *                 </intent-filter>
- *                 <intent-filter>
- *                     <action android:name="android.intent.action.SEND" />
- *                     <category android:name="android.intent.category.DEFAULT" />
- *                     <data android:mimeType="application/pdf" />
- *                 </intent-filter>
- *                 <intent-filter>
- *                     <action android:name="android.intent.action.SEND" />
- *                     <category android:name="android.intent.category.DEFAULT" />
- *                     <data android:mimeType="image/*" />
- *                 </intent-filter>
- *             </activity>
- *
- *             <service
- *                 android:name=".Mpt2PrintService"
- *                 android:exported="true"
- *                 android:permission="android.permission.BIND_PRINT_SERVICE">
- *                 <intent-filter>
- *                     <action android:name="android.printservice.PrintService" />
- *                 </intent-filter>
- *                 <meta-data
- *                     android:name="android.printservice"
- *                     android:resource="@xml/printservice" />
- *             </service>
- *         </application>
- *     </manifest>
- *
- *  5. Viršuje spauskite: Build -> Build Bundle(s) / APK(s) -> Build APK(s).
- *  6. Gautą app-debug.apk persikelkite į telefoną ir įdiekite.
- * ============================================================================
- */
-
 package lt.geliu.spausdintuvas
 
 import android.Manifest
@@ -509,4 +439,90 @@ object EscPosBluetoothPrinter {
         }
     }
 
-  
+    /**
+     * Atspausdina visus PDF puslapius, automatiškai apkarpydamas tuščius baltus kraštus.
+     */
+    fun printPdfDescriptor(context: Context, macAddress: String, pfd: ParcelFileDescriptor) {
+        val renderer = PdfRenderer(pfd)
+        val socket = openSocket(context, macAddress)
+        try {
+            val out = socket.outputStream
+            out.write(byteArrayOf(0x1B, 0x40)) // ESC @
+
+            for (i in 0 until renderer.pageCount) {
+                val page = renderer.openPage(i)
+                try {
+                    // Renderiname aukšta raiška (x3), kad smulkus tekstas būtų itin ryškus
+                    val scale = 3
+                    val rawBmp = Bitmap.createBitmap(
+                        page.width * scale,
+                        page.height * scale,
+                        Bitmap.Config.ARGB_8888
+                    )
+                    val canvas = Canvas(rawBmp)
+                    canvas.drawColor(Color.WHITE)
+                    page.render(rawBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+
+                    writeBitmapToStream(out, rawBmp)
+                    rawBmp.recycle()
+                } finally {
+                    page.close()
+                }
+            }
+
+            // Pastumiame popierių 3 eilutėmis į priekį, kad būtų patogu nuplėšti (jokių reklamų!)
+            out.write(byteArrayOf(0x1B, 0x64, 0x03))
+            out.flush()
+            Thread.sleep(300)
+        } finally {
+            try { renderer.close() } catch (_: Exception) {}
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Atspausdina vieną nuotrauką (Bitmap).
+     */
+    fun printBitmap(context: Context, macAddress: String, source: Bitmap) {
+        val socket = openSocket(context, macAddress)
+        try {
+            val out = socket.outputStream
+            out.write(byteArrayOf(0x1B, 0x40)) // ESC @
+            writeBitmapToStream(out, source)
+            out.write(byteArrayOf(0x1B, 0x64, 0x03)) // Pastumti 3 eilutes
+            out.flush()
+            Thread.sleep(300)
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Apkarpo baltus kraštus, pritaiko tiksliai 384 taškų pločiui ir išsiunčia ESC/POS GS v 0 komandomis.
+     */
+    private fun writeBitmapToStream(out: OutputStream, source: Bitmap) {
+        val cropped = cropWhiteMargins(source)
+        val targetHeight = ((cropped.height.toFloat() / cropped.width.toFloat()) * PRINTER_WIDTH_DOTS)
+            .toInt()
+            .coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(cropped, PRINTER_WIDTH_DOTS, targetHeight, true)
+        if (cropped !== source) cropped.recycle()
+
+        try {
+            val widthBytes = PRINTER_WIDTH_DOTS / 8 // 48 baitai eilutėje
+            var yStart = 0
+            while (yStart < scaled.height) {
+                val sliceH = minOf(SLICE_HEIGHT, scaled.height - yStart)
+                val baos = ByteArrayOutputStream()
+
+                // ESC/POS komanda: GS v 0 m xL xH yL yH [duomenys]
+                baos.write(0x1D)
+                baos.write(0x76)
+                baos.write(0x30)
+                baos.write(0x00) // Normalus dydis
+                baos.write(widthBytes and 0xFF)
+                baos.write((widthBytes shr 8) and 0xFF)
+                baos.write(sliceH and 0xFF)
+                baos.write((sliceH shr 8) and 0xFF)
+
+                val rowPixels = IntArray(PRIN
