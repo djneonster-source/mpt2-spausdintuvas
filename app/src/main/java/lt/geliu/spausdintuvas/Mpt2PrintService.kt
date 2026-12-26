@@ -525,4 +525,83 @@ object EscPosBluetoothPrinter {
                 baos.write(sliceH and 0xFF)
                 baos.write((sliceH shr 8) and 0xFF)
 
-                val rowPixels = IntArray(PRIN
+                val rowPixels = IntArray(PRINTER_WIDTH_DOTS)
+                for (y in yStart until (yStart + sliceH)) {
+                    scaled.getPixels(rowPixels, 0, PRINTER_WIDTH_DOTS, 0, y, PRINTER_WIDTH_DOTS, 1)
+                    for (byteIdx in 0 until widthBytes) {
+                        var b = 0
+                        for (bit in 0 until 8) {
+                            val px = rowPixels[byteIdx * 8 + bit]
+                            val r = (px shr 16) and 0xFF
+                            val g = (px shr 8) and 0xFF
+                            val bl = px and 0xFF
+                            val luma = (0.299 * r + 0.587 * g + 0.114 * bl).toInt()
+                            // Tamsus pikselis (< 175) = spausdinamas juodas taškas
+                            if (luma < 175) {
+                                b = b or (1 shl (7 - bit))
+                            }
+                        }
+                        baos.write(b)
+                    }
+                }
+
+                out.write(baos.toByteArray())
+                out.flush()
+                // Trumpa pauzė, kad MPT-II Bluetooth buferis spėtų apdoroti juostą
+                Thread.sleep(60)
+                yStart += sliceH
+            }
+        } finally {
+            scaled.recycle()
+        }
+    }
+
+    /**
+     * Automatiškai nukerpa baltus A4 lapo kraštus aplink čekio tekstą,
+     * kad čekis užimtų visą 58 mm popieriaus plotį ir nebūtų sumažintas.
+     */
+    private fun cropWhiteMargins(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        var minX = w
+        var minY = h
+        var maxX = 0
+        var maxY = 0
+        var foundDark = false
+
+        // Tikriname kas antrą pikselį dėl greičio
+        var y = 0
+        while (y < h) {
+            val rowOffset = y * w
+            var x = 0
+            while (x < w) {
+                val px = pixels[rowOffset + x]
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                if (r < 240 || g < 240 || b < 240) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    foundDark = true
+                }
+                x += 2
+            }
+            y += 2
+        }
+
+        if (!foundDark || maxX <= minX || maxY <= minY) return src
+
+        val pad = 8
+        val left = (minX - pad).coerceAtLeast(0)
+        val top = (minY - pad).coerceAtLeast(0)
+        val right = (maxX + pad).coerceAtMost(w - 1)
+        val bottom = (maxY + pad).coerceAtMost(h - 1)
+
+        return Bitmap.createBitmap(src, left, top, right - left + 1, bottom - top + 1)
+    }
+}
